@@ -22,6 +22,9 @@
     const API_BASE = '/session-manager/api/'
     const API_TIMEOUT_MS = 15_000
     const BATCH_SIZE = 20
+    const PAGE_SIZE = 100
+    const useDeferredValue = React.useDeferredValue ?? ((value) => value)
+    const EMPTY = []
     const SHOW_PATH_STORAGE_KEY = 'dsh-session-manager.showPath'
 
     // --- locale -----------------------------------------------------------------
@@ -43,8 +46,17 @@
       emptySearch: '没有匹配的会话',
       loading: '正在读取…',
       retry: '重试',
-      selectAll: '全选',
+      selectAll: '全选本页',
       selectedCount: '已选 {n} 项',
+      selectedElsewhere: '其中 {n} 项在其他页',
+      clearSelection: '清空选择',
+      selectionChanged: '所选会话已不可操作，请取消后重新选择。',
+      previousPage: '上一页',
+      nextPage: '下一页',
+      pageStatus: '{start}–{end} / {n} 行',
+      searchPending: '正在搜索…',
+      searchContext: '匹配会话的上级',
+      treeSearchOpen: '搜索时展开匹配路径',
       archive: '归档',
       unarchive: '移出归档',
       deleting: '删除中…',
@@ -105,7 +117,7 @@
       unarchiveConfirmTitle: '移出归档？',
       unarchiveConfirmBody: '将 {n} 个会话移出归档，它们会重新出现在「所有对话」中。',
       deleteConfirmTitle: '永久删除所选会话？',
-      deleteConfirmBody: '将永久删除 {n} 个会话及其子代理会话的记录（会话日志、统计与工作区记账），此操作无法恢复。',
+      deleteConfirmBody: '将永久删除所选的 {n} 个会话及其所有子代理记录，包括已折叠、被筛除或在其他页的后代。此操作无法恢复。',
       deleteConfirmRunning: '其中 {n} 个会话正在运行，删除会先停止它们的任务。',
       ackDelete: '我已了解后果，确认删除',
       cancel: '取消',
@@ -143,8 +155,17 @@
       emptySearch: 'No matching sessions',
       loading: 'Loading…',
       retry: 'Retry',
-      selectAll: 'Select all',
+      selectAll: 'Select this page',
       selectedCount: '{n} selected',
+      selectedElsewhere: '{n} selected on other pages',
+      clearSelection: 'Clear selection',
+      selectionChanged: 'The selection is no longer actionable. Cancel and select the sessions again.',
+      previousPage: 'Previous page',
+      nextPage: 'Next page',
+      pageStatus: '{start}–{end} / {n} rows',
+      searchPending: 'Searching…',
+      searchContext: 'Ancestor of a matching session',
+      treeSearchOpen: 'Matching paths are expanded during search',
       archive: 'Archive',
       unarchive: 'Unarchive',
       deleting: 'Deleting…',
@@ -205,7 +226,7 @@
       unarchiveConfirmTitle: 'Unarchive the selected sessions?',
       unarchiveConfirmBody: '{n} sessions will return to All conversations.',
       deleteConfirmTitle: 'Permanently delete the selected sessions?',
-      deleteConfirmBody: 'This permanently deletes {n} sessions and their subagent sessions (logs, statistics and workspace accounting). It cannot be undone.',
+      deleteConfirmBody: 'This permanently deletes the {n} selected sessions and all their subagent records, including folded, filtered or off-page descendants. It cannot be undone.',
       deleteConfirmRunning: '{n} of them are running; deleting stops their tasks first.',
       ackDelete: 'I understand the consequences. Confirm deletion',
       cancel: 'Cancel',
@@ -273,11 +294,12 @@
 
     /** Re-render when the locale snapshot changes. */
     function useLocaleRevision() {
-      const [, setRevision] = useState(0)
+      const [revision, setRevision] = useState(0)
       useEffect(() => {
         if (localeService === null || typeof localeService.subscribe !== 'function') return undefined
         return localeService.subscribe(() => setRevision((value) => value + 1))
       }, [])
+      return revision
     }
 
     // --- helpers ----------------------------------------------------------------
@@ -299,9 +321,9 @@
     }
 
     /** Relative time label with dictionary keys. */
-    function timeLabel(ts) {
+    function timeLabel(ts, now = Date.now()) {
       if (!Number.isFinite(ts)) return '—'
-      const diff = Math.max(0, Date.now() - ts)
+      const diff = Math.max(0, now - ts)
       const minute = 60_000
       const hour = 60 * minute
       const day = 24 * hour
@@ -816,69 +838,260 @@
       )
     }
 
-    // --- section -------------------------------------------------------------------
-    /**
-     * Group and order rows: subagents nest under their present parent; a row
-     * whose parent is absent (or filtered out) becomes top-level.
-     * @param rows - list rows.
-     * @returns ordered entries with depth.
-     */
-    function arrangeRows(rows) {
-      const byNorm = new Map()
-      for (const row of rows) byNorm.set(normId(row.id), row)
-      const children = new Map()
-      const roots = []
-      for (const row of rows) {
-        const parentNorm = row.origin === 'subagent' && typeof row.parentId === 'string' ? normId(row.parentId) : undefined
-        if (parentNorm !== undefined && byNorm.has(parentNorm) && parentNorm !== normId(row.id)) {
-          const list = children.get(parentNorm) ?? []
-          list.push(row)
-          children.set(parentNorm, list)
-        } else {
-          roots.push(row)
-        }
+    // --- list projection --------------------------------------------------------
+    const sameValues = (a, b) => a === b || (a?.length === b.length && a.every((value, i) => Object.is(value, b[i])))
+    const samePageValues = (a, b) => a === b || (a?.length === b.length && a.every(([title, time], i) => title === b[i][0] && Object.is(time, b[i][1])))
+    const summaryOf = (state, id) => state?.byId?.[id] ?? state?.byId?.[id.startsWith('session-') ? id.slice(8) : `session-${id}`]
+
+    function selectCurrentId(state) {
+      for (const summary of Object.values(state?.byId ?? {})) {
+        if ((summary?.retainedBy?.mainView ?? 0) > 0) return normId(summary.id)
       }
-      const ordered = []
-      const walk = (row, depth, parentId) => {
-        ordered.push({ row, depth, parentId })
-        for (const child of children.get(normId(row.id)) ?? []) walk(child, depth + 1, normId(row.id))
-      }
-      const score = (row) => row._updatedAt ?? row.createdAt ?? 0
-      roots.sort((left, right) => score(right) - score(left))
-      for (const root of roots) walk(root, 0, undefined)
-      return ordered
+      return undefined
     }
 
-    /**
-     * The Settings section component.
-     * @param props - slot props (`t`, `useSessions`, `useWorkspaces`, `close`).
-     * @returns the section.
-     */
+    function toggleSet(previous, id) {
+      const next = new Set(previous)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    }
+
+    function buildGroups(rows, tab, view) {
+      const byWorkspace = new Map()
+      for (const row of rows) {
+        if (Boolean(row.archived) !== (tab === 'archived')) continue
+        const key = view === 'workspace' ? row.cwd || null : null
+        if (!byWorkspace.has(key)) byWorkspace.set(key, [])
+        byWorkspace.get(key).push({ row, id: normId(row.id), title: (row.title ?? row.displayTitle ?? '').toLowerCase(), searchId: row.id.toLowerCase() })
+      }
+      return Array.from(byWorkspace, ([key, records]) => {
+        const known = new Set(records.map((record) => record.id))
+        const roots = []
+        const children = new Map()
+        for (const record of records) {
+          const parent = record.row.origin === 'subagent' ? normId(record.row.parentId) : undefined
+          if (parent === record.id || !known.has(parent)) roots.push(record)
+          else {
+            if (!children.has(parent)) children.set(parent, [])
+            children.get(parent).push(record)
+          }
+        }
+        return { key, records, roots, children }
+      })
+    }
+
+    function arrangeRows(group, updatedAt) {
+      const entries = []
+      const seen = new Set()
+      const walk = (root) => {
+        const stack = [{ record: root, depth: 0, parent: undefined }]
+        while (stack.length > 0) {
+          const entry = stack.pop()
+          const { record, depth } = entry
+          if (seen.has(record)) continue
+          seen.add(record)
+          entries.push(entry)
+          const children = group.children.get(record.id) ?? EMPTY
+          for (let i = children.length - 1; i >= 0; i--) {
+            if (!seen.has(children[i])) stack.push({ record: children[i], depth: depth + 1, parent: record })
+          }
+        }
+      }
+      const score = (record) => updatedAt.get(record.id) ?? record.row.createdAt ?? 0
+      for (const root of group.roots.toSorted((a, b) => score(b) - score(a))) walk(root)
+      // Invalid cyclic lineage must not make persisted rows unreachable.
+      if (seen.size !== group.records.length) {
+        for (const record of group.records) if (!seen.has(record)) walk(record)
+      }
+      return entries
+    }
+
+    function projectGroup(entries, expanded, wanted) {
+      const result = []
+      if (wanted !== '') {
+        const ancestors = new Set()
+        let count = 0
+        for (let i = entries.length - 1; i >= 0; i--) {
+          const entry = entries[i]
+          const { record, parent } = entry
+          const matches = record.title.includes(wanted) || record.searchId.includes(wanted)
+          const hasChildren = ancestors.has(record)
+          if (!matches && !hasChildren) continue
+          if (matches) count++
+          if (parent !== undefined) ancestors.add(parent)
+          result.push({ ...entry, hasChildren, treeOpen: hasChildren, context: !matches })
+        }
+        return { entries: result.reverse(), count }
+      }
+      let collapsedDepth = Infinity
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i]
+        if (entry.depth > collapsedDepth) continue
+        const hasChildren = entries[i + 1]?.depth > entry.depth
+        const treeOpen = hasChildren && expanded.has(entry.record.id)
+        collapsedDepth = hasChildren && !treeOpen ? entry.depth : Infinity
+        result.push({ ...entry, hasChildren, treeOpen, context: false })
+      }
+      return { entries: result, count: entries.length }
+    }
+
+    function pageOf(groups, start) {
+      const result = []
+      let available = PAGE_SIZE
+      for (const group of groups) {
+        if (start >= group.entries.length) {
+          start -= group.entries.length
+          continue
+        }
+        const entries = group.entries.slice(start, start + available)
+        result.push({ ...group, entries })
+        available -= entries.length
+        if (available === 0) break
+        start = 0
+      }
+      return result
+    }
+
+    function workspaceNameOf(cwd, names) {
+      if (cwd === null) return undefined
+      return names.get(cwd.replace(/[\\/]+$/, '')) ?? cwd.split(/[\\/]/).filter(Boolean).at(-1) ?? cwd
+    }
+
+    function SessionRowView({ row, depth, hasChildren, treeOpen, inSearch, context, title, time, revision, now,
+      blocked, isCurrent, isSelected, isOpen, titleOpen, detail, detailStatus,
+      toggleTitle, toggleTree, toggleRow, openDetails, deleteFilesOf, openRowFolder }) {
+      const absolute = useMemo(() => absoluteTime(time), [time, revision])
+      const relative = useMemo(() => timeLabel(time, now), [time, now, revision])
+      const size = useMemo(() => formatBytes(row.sizeBytes ?? 0), [row.sizeBytes])
+      return React.createElement('div', null,
+        React.createElement('div', {
+          className: `ssm-row${isSelected ? ' on' : ''}`,
+          style: { paddingLeft: 8 + depth * 16 },
+          onClick: (event) => {
+            if (event.target.closest('button,input,label,a') !== null) return
+            toggleTitle(row.id)
+          },
+        },
+        React.createElement('span', { className: 'ssm-treeSlot' },
+          hasChildren
+            ? React.createElement('button', {
+              type: 'button',
+              className: 'ssm-treeBtn',
+              title: translate(inSearch ? 'treeSearchOpen' : treeOpen ? 'treeToggleCollapse' : 'treeToggle'),
+              'aria-label': translate(inSearch ? 'treeSearchOpen' : treeOpen ? 'treeToggleCollapse' : 'treeToggle'),
+              'aria-expanded': treeOpen,
+               disabled: inSearch,
+              onClick: () => toggleTree(row.id),
+            }, React.createElement('span', { className: `ssm-treeChevron${treeOpen ? ' open' : ''}` },
+              React.createElement(TreeChevron)))
+            : null),
+        React.createElement('span', { className: 'ssm-check' },
+          isCurrent
+            ? React.createElement('span', { className: 'ssm-badge current' }, translate('current'))
+            : context ? React.createElement('span', { className: 'ssm-badge', title: translate('searchContext'), 'aria-label': translate('searchContext') }, '↳')
+           : React.createElement('input', {
+              type: 'checkbox',
+              checked: isSelected,
+                 disabled: blocked,
+              'aria-label': title,
+              onChange: (event) => toggleRow(row.id, event.target.checked),
+            })),
+        depth > 0 ? React.createElement('span', { className: 'ssm-badge sub' }, translate('subagent')) : null,
+        row.archived ? React.createElement('span', { className: 'ssm-badge' }, translate('tabArchived')) : null,
+        React.createElement('span', {
+          className: 'ssm-titleCell',
+          role: 'button',
+          tabIndex: 0,
+          'aria-expanded': titleOpen,
+          'aria-label': title,
+          onKeyDown: (event) => {
+            if (event.key !== 'Enter' && event.key !== ' ') return
+            event.preventDefault()
+            event.stopPropagation()
+            toggleTitle(row.id)
+          },
+        },
+          React.createElement('span', { className: 'ssm-titleText' },
+            React.createElement('span', { className: `ssm-rowTitle${titleOpen ? ' expanded' : ''}`, title: title }, title),
+            React.createElement('span', { className: 'ssm-rowSub', title: row.id }, row.id))),
+        React.createElement('span', { className: 'ssm-time', title: absolute }, relative),
+        React.createElement('span', { className: 'ssm-time ssm-size' }, size),
+        React.createElement('button', {
+          type: 'button', className: 'ssm-iconBtn', title: translate('copySessionFile'), 'aria-label': translate('copySessionFile'),
+           disabled: context,
+          onClick: async () => {
+            try {
+              let path
+              try {
+                path = (await api('session-file-path', { sessionId: row.id })).path
+              } catch (reason) {
+                // Hosts before 0.2.0 know only `open-folder`; the route
+                // returns the record directory, so append the v4 log name.
+                if (!reason || reason.code !== 'not-found') throw reason
+                const dir = (await api('open-folder', { sessionId: row.id })).path
+                const sep = dir.endsWith('/') || dir.endsWith('\\') ? '' : dir.includes('\\') ? '\\' : '/'
+                path = `${dir}${sep}session.v4.jsonl.zstd`
+              }
+              await copyText(path)
+              emitToast(translate('copyPathToast', { path }))
+            } catch (reason) {
+              emitToast(translate('copyPathFailed', { message: reason instanceof Error ? reason.message : String(reason) }))
+            }
+          },
+        }, React.createElement(CopyIcon, { size: 14 })),
+        React.createElement('button', {
+          type: 'button', className: 'ssm-iconBtn', title: translate('details'), 'aria-label': translate('details'), 'aria-expanded': isOpen,
+           disabled: context,
+          onClick: () => void openDetails(row.id, isOpen, detail !== undefined),
+        }, React.createElement('span', { className: `ssm-chevron${isOpen ? ' open' : ''}` },
+          ChevronIcon !== undefined ? React.createElement(ChevronIcon, { size: 12 }) : React.createElement(FallbackIcon, { path: ICON_CHEVRON, size: 12, filled: false })))
+        )
+        , isOpen && !context
+          ? React.createElement(DetailsPanel, {
+            details: detail ?? null,
+            loading: detailStatus === 'loading',
+            error: detailStatus !== 'loading' ? detailStatus : undefined,
+            onDeleteFiles: (paths) => deleteFilesOf(row.id, paths),
+            onOpenFolder: () => openRowFolder(row.id),
+          })
+          : null)
+    }
+    const SessionRow = typeof React.memo === 'function' ? React.memo(SessionRowView) : SessionRowView
+
+    // --- section ----------------------------------------------------------------
     function Section(props) {
-      useLocaleRevision()
-      const sessionsState = typeof props.useSessions === 'function' ? props.useSessions((value) => value) : undefined
-      const workspacesState = typeof props.useWorkspaces === 'function' ? props.useWorkspaces((value) => value) : undefined
+      const revision = useLocaleRevision()
+      const useSessions = props.useSessions
+      const hasSessions = typeof useSessions === 'function'
+      const currentId = hasSessions ? useSessions(selectCurrentId) : undefined
       const [tab, setTab] = useState('all')
       const [view, setView] = useState('workspace')
       const [query, setQuery] = useState('')
+      const [page, setPage] = useState(0)
       const [rows, setRows] = useState([])
       const [phase, setPhase] = useState('loading')
       const [error, setError] = useState(null)
       const [selected, setSelected] = useState(() => new Set())
       const [expanded, setExpanded] = useState(() => new Set())
-      const [treeCollapsed, setTreeCollapsed] = useState(() => new Set())
+      const [treeExpanded, setTreeExpanded] = useState(() => new Set())
       const [titleExpanded, setTitleExpanded] = useState(() => new Set())
       const [details, setDetails] = useState(() => new Map())
       const [detailState, setDetailState] = useState(() => new Map())
+      const pendingDetails = useRef(new Set())
       const [busy, setBusy] = useState(null)
       const [notice, setNotice] = useState(null)
       const [agentTools, setAgentTools] = useState(null)
       const [agentToolBusy, setAgentToolBusy] = useState(null)
+      const [agentToolsRequested, setAgentToolsRequested] = useState(false)
       const [agentToolsReload, setAgentToolsReload] = useState(0)
       const [confirm, setConfirm] = useState(null)
       const [ack, setAck] = useState(false)
+      const [now, setNow] = useState(Date.now)
+      const listRef = useRef(null)
 
       useEffect(() => {
+        if (!agentToolsRequested) return undefined
         let cancelled = false
         setAgentTools(null)
         api('agent-tools')
@@ -887,156 +1100,118 @@
             if (!cancelled) setAgentTools({ available: false, tools: [], reason: reason instanceof Error ? reason.message : String(reason) })
           })
         return () => { cancelled = true }
-      }, [agentToolsReload])
-
-      const byId = sessionsState?.byId ?? {}
-      const workspaceItems = Array.isArray(workspacesState?.items) ? workspacesState.items : []
-
-      /** Normalized current-session id, derived the way the sidebar derives it. */
-      const currentId = useMemo(() => {
-        for (const value of Object.values(byId)) {
-          if (value && value.retainedBy && (value.retainedBy.mainView ?? 0) > 0) return normId(value.id)
-        }
-        return undefined
-      }, [byId])
-
-      /** Summary for either id spelling. */
-      const summaryOf = useCallback((id) => {
-        if (byId[id] !== undefined) return byId[id]
-        const other = id.startsWith('session-') ? id.slice(8) : `session-${id}`
-        return byId[other]
-      }, [byId])
-
-      /** Workspace display name for a cwd. */
-      const workspaceNameOf = useCallback((cwd) => {
-        if (typeof cwd !== 'string' || cwd === '') return translate('groupUngrouped')
-        for (const item of workspaceItems) {
-          if (typeof item?.path === 'string' && item.path.replace(/[\\/]+$/, '') === cwd.replace(/[\\/]+$/, '')) {
-            return item.title ?? item.path
-          }
-        }
-        const parts = cwd.split(/[\\/]/).filter(Boolean)
-        return parts.length > 0 ? parts[parts.length - 1] : cwd
-      }, [workspaceItems])
+      }, [agentToolsRequested, agentToolsReload])
 
       const reload = useCallback(async () => {
         setPhase('loading')
         setError(null)
         try {
           const value = await api('list')
-          const list = Array.isArray(value?.sessions) ? value.sessions : []
-          setRows(list)
+          setRows(Array.isArray(value?.sessions) ? value.sessions : [])
           setPhase('ready')
         } catch (reason) {
           setError(reason instanceof Error ? reason.message : String(reason))
           setPhase('error')
         }
       }, [])
-
       useEffect(() => { void reload() }, [reload])
+      useEffect(() => {
+        if (tab === 'tools') return undefined
+        const timer = setInterval(() => setNow(Date.now()), 60_000)
+        return () => clearInterval(timer)
+      }, [tab])
 
-      /** Host rows enriched with the client store's fresher activity time. */
-      const enrichedRows = useMemo(
-        () => rows.map((row) => ({ ...row, _updatedAt: summaryOf(row.id)?.updatedAt ?? row.createdAt ?? 0 })),
-        [rows, summaryOf],
-      )
-
-      const visible = useMemo(() => {
-        const wanted = query.trim().toLowerCase()
-        return enrichedRows.filter((row) => {
-          if (tab === 'archived' ? !row.archived : row.archived) return false
-          if (wanted === '') return true
-          const title = (row.title ?? row.displayTitle ?? '').toLowerCase()
-          return title.includes(wanted) || row.id.toLowerCase().includes(wanted)
-        })
-      }, [enrichedRows, tab, query])
-
-      const groups = useMemo(() => {
-        if (view !== 'workspace') return [{ key: '__flat__', title: null, rows: visible }]
-        const map = new Map()
-        for (const row of visible) {
-          const key = typeof row.cwd === 'string' && row.cwd !== '' ? row.cwd : '__ungrouped__'
-          const list = map.get(key) ?? []
-          list.push(row)
-          map.set(key, list)
+      const requested = query.trim().toLowerCase()
+      const wanted = useDeferredValue(requested)
+      const searching = wanted !== requested
+      const groups = useMemo(() => tab === 'tools' ? EMPTY : buildGroups(rows, tab, view), [rows, tab, view])
+      const roots = useMemo(() => groups.flatMap((group) => group.roots), [groups])
+      const selectTimes = useCallback((state) => roots.map(({ row }) => summaryOf(state, row.id)?.updatedAt), [roots])
+      const rootTimes = hasSessions ? useSessions(selectTimes, sameValues) : EMPTY
+      const selectNames = useCallback((state) => {
+        if (view !== 'workspace' || groups.length === 0) return EMPTY
+        const names = new Map()
+        for (const item of state?.items ?? EMPTY) {
+          if (typeof item?.path !== 'string') continue
+          const path = item.path.replace(/[\\/]+$/, '')
+          if (!names.has(path)) names.set(path, item.title ?? item.path)
         }
-        return [...map.entries()].map(([key, list]) => ({
-          key,
-          title: key === '__ungrouped__' ? translate('groupUngrouped') : workspaceNameOf(key),
-          rows: list,
-        }))
-      }, [view, visible, workspaceNameOf])
+        return groups.map((group) => workspaceNameOf(group.key, names))
+      }, [groups, view])
+      const groupNames = typeof props.useWorkspaces === 'function' ? props.useWorkspaces(selectNames, sameValues) : EMPTY
+      const arranged = useMemo(() => {
+        const updatedAt = new Map(roots.map((record, i) => [record.id, rootTimes[i]]))
+        return groups.map((group) => arrangeRows(group, updatedAt))
+      }, [groups, roots, rootTimes])
+      const visibleGroups = useMemo(() => arranged.map((entries, i) => ({
+        key: groups[i].key, index: i, ...projectGroup(entries, treeExpanded, wanted),
+      })), [arranged, groups, treeExpanded, wanted])
+      const total = visibleGroups.reduce((n, group) => n + group.entries.length, 0)
+      const matchCount = visibleGroups.reduce((n, group) => n + group.count, 0)
+      const lastPage = Math.max(0, Math.ceil(total / PAGE_SIZE) - 1)
+      const pageIndex = Math.min(page, lastPage)
+      const start = pageIndex * PAGE_SIZE
+      const pageGroups = useMemo(() => pageOf(visibleGroups, start), [visibleGroups, start])
+      const pageEntries = useMemo(() => pageGroups.flatMap((group) => group.entries), [pageGroups])
+      useEffect(() => { if (page !== pageIndex) setPage(pageIndex) }, [page, pageIndex])
+      useEffect(() => { if (listRef.current !== null) listRef.current.scrollTop = 0 }, [pageIndex, view, tab, wanted])
 
-      const arranged = useMemo(() => groups.map((group) => ({ ...group, entries: arrangeRows(group.rows) })), [groups])
-
-      const treeIndex = useMemo(() => {
-        const parentOf = new Map()
-        const parentIds = new Set()
-        for (const group of arranged) {
-          for (const entry of group.entries) {
-            parentOf.set(normId(entry.row.id), entry.parentId)
-            if (typeof entry.parentId === 'string') parentIds.add(entry.parentId)
+      const selectPageValues = useCallback((state) => pageEntries.map(({ record: { row } }) => {
+        const summary = summaryOf(state, row.id)
+        return [row.title ?? summary?.title ?? summary?.displayTitle ?? row.displayTitle ?? row.id, summary?.updatedAt ?? row.createdAt]
+      }), [pageEntries])
+      const pageValues = hasSessions ? useSessions(selectPageValues, samePageValues) : selectPageValues(undefined)
+      const valuesById = useMemo(() => new Map(pageEntries.map(({ record }, i) => [record.row.id, pageValues[i]])), [pageEntries, pageValues])
+      const eligible = useMemo(() => {
+        const result = new Map()
+        for (const group of visibleGroups) {
+          for (const { record, context } of group.entries) {
+            if (!context && record.id !== currentId) result.set(record.row.id, record.row)
           }
         }
-        const hidden = (entry) => {
-          let parent = entry.parentId
-          const seen = new Set()
-          while (typeof parent === 'string' && !seen.has(parent)) {
-            if (treeCollapsed.has(parent)) return true
-            seen.add(parent)
-            parent = parentOf.get(parent)
-          }
-          return false
-        }
-        return { parentIds, hidden }
-      }, [arranged, treeCollapsed])
-
-      const selectable = useMemo(() => visible.filter((row) => normId(row.id) !== currentId && !row.archived), [visible, currentId])
-      const archivedSelectable = useMemo(() => visible.filter((row) => normId(row.id) !== currentId), [visible, currentId])
-      const selectableRows = tab === 'archived' ? archivedSelectable : selectable
-
-      const allSelected = selectableRows.length > 0 && selectableRows.every((row) => selected.has(row.id))
-
-      const toggleSelectAll = () => {
+        return result
+      }, [visibleGroups, currentId])
+      const selectedIds = useMemo(() => [...selected].filter((id) => eligible.has(id)), [selected, eligible])
+      // Filtering/collapsing removes selection, not just its checkbox.
+      useEffect(() => {
         setSelected((previous) => {
-          if (allSelected) {
-            const next = new Set(previous)
-            for (const row of selectableRows) next.delete(row.id)
-            return next
-          }
-          const next = new Set(previous)
-          for (const row of selectableRows) next.add(row.id)
-          return next
+          const next = [...previous].filter((id) => eligible.has(id))
+          return next.length === previous.size ? previous : new Set(next)
         })
-      }
-
-      const toggleRow = (row, checked) => {
+      }, [eligible])
+      const pageIds = useMemo(() => pageEntries.map(({ record }) => record.row.id).filter((id) => eligible.has(id)), [pageEntries, eligible])
+      const selectedHere = pageIds.reduce((count, id) => count + Number(selected.has(id)), 0)
+      const allSelected = pageIds.length > 0 && selectedHere === pageIds.length
+      const selectedElsewhere = selectedIds.length - selectedHere
+      const toggleSelectAll = (event) => {
+        const checked = event.target.checked
         setSelected((previous) => {
           const next = new Set(previous)
-          if (checked) next.add(row.id)
-          else next.delete(row.id)
+          for (const id of pageIds) checked ? next.add(id) : next.delete(id)
           return next
         })
       }
-
-      const toggleTree = (row) => {
-        const id = normId(row.id)
-        setTreeCollapsed((previous) => {
+      const toggleRow = useCallback((id, checked) => {
+        setSelected((previous) => {
           const next = new Set(previous)
-          if (next.has(id)) next.delete(id)
-          else next.add(id)
+          checked ? next.add(id) : next.delete(id)
           return next
         })
+      }, [])
+      const toggleTree = useCallback((id) => {
+        setTreeExpanded((previous) => toggleSet(previous, normId(id)))
+      }, [])
+      const toggleTitle = useCallback((id) => {
+        setTitleExpanded((previous) => toggleSet(previous, id))
+      }, [])
+      const changeTab = (next) => {
+        if (next === tab) return
+        if (next === 'tools') setAgentToolsRequested(true)
+        setSelected(new Set())
+        setPage(0)
+        setTab(next)
       }
-
-      const toggleTitle = (row) => {
-        setTitleExpanded((previous) => {
-          const next = new Set(previous)
-          if (next.has(row.id)) next.delete(row.id)
-          else next.add(row.id)
-          return next
-        })
-      }
+      const changeView = (next) => { setPage(0); setView(next) }
 
       const toggleAgentTool = async (tool, enabled) => {
         setAgentToolBusy(tool.id)
@@ -1052,35 +1227,40 @@
         }
       }
 
-      const openDetails = useCallback(async (row) => {
-        setExpanded((previous) => {
-          const next = new Set(previous)
-          if (next.has(row.id)) next.delete(row.id)
-          else next.add(row.id)
-          return next
-        })
-        if (expanded.has(row.id)) return
-        if (details.has(row.id) || detailState.get(row.id) === 'loading') return
-        setDetailState((previous) => new Map(previous).set(row.id, 'loading'))
+      const openDetails = useCallback(async (id, isOpen, cached) => {
+        setExpanded((previous) => toggleSet(previous, id))
+        if (isOpen || cached || pendingDetails.current.has(id)) return
+        pendingDetails.current.add(id)
+        setDetailState((previous) => new Map(previous).set(id, 'loading'))
         try {
-          const value = await api('details', { sessionId: row.id })
-          setDetails((previous) => new Map(previous).set(row.id, value))
+          const value = await api('details', { sessionId: id })
+          setDetails((previous) => new Map(previous).set(id, value))
           setDetailState((previous) => {
             const next = new Map(previous)
-            next.delete(row.id)
+            next.delete(id)
             return next
           })
         } catch (reason) {
-          setDetailState((previous) => new Map(previous).set(row.id, reason instanceof Error ? reason.message : String(reason)))
+          setDetailState((previous) => new Map(previous).set(id, reason instanceof Error ? reason.message : String(reason)))
+        } finally {
+          pendingDetails.current.delete(id)
         }
-      }, [expanded, details, detailState])
+      }, [])
 
-      const deleteFilesOf = useCallback(async (row, paths) => {
+      const openRowFolder = useCallback(async (id) => {
+        try {
+          await openFolder(id)
+        } catch (reason) {
+          setNotice(`${translate('openFolderFailed')}: ${reason instanceof Error ? reason.message : String(reason)}`)
+        }
+      }, [])
+
+      const deleteFilesOf = useCallback(async (id, paths) => {
         let deleted = 0
         let lastError = null
         for (const path of paths) {
           try {
-            await api('delete-file', { sessionId: row.id, path })
+            await api('delete-file', { sessionId: id, path })
             deleted += 1
           } catch (reason) {
             lastError = reason
@@ -1088,8 +1268,8 @@
         }
         if (deleted > 0) {
           try {
-            const value = await api('details', { sessionId: row.id })
-            setDetails((previous) => new Map(previous).set(row.id, value))
+            const value = await api('details', { sessionId: id })
+            setDetails((previous) => new Map(previous).set(id, value))
           } catch {
             // The file list refreshes on the next expand.
           }
@@ -1130,21 +1310,24 @@
       }, [reload])
 
       const openConfirm = (kind) => {
-        const ids = [...selected]
-        if (ids.length === 0) return
+        if (selectedIds.length === 0 || searching || busy !== null) return
         setAck(false)
-        setConfirm({ kind, ids })
+        setConfirm({ kind, ids: selectedIds, selectedElsewhere })
       }
-
-      const runningSelected = confirm === null ? 0 : rows.filter((row) => confirm.ids.includes(row.id) && (summaryOf(row.id)?.running ?? row.running)).length
+      const confirmValid = confirm !== null && !searching && confirm.ids.every((id) => eligible.has(id) && selected.has(id))
+      const selectRunning = useCallback((state) => {
+        if (confirm?.kind !== 'delete') return 0
+        return confirm.ids.reduce((n, id) => n + Number(Boolean(summaryOf(state, id)?.running ?? eligible.get(id)?.running)), 0)
+      }, [confirm, eligible])
+      const runningSelected = hasSessions ? useSessions(selectRunning) : selectRunning(undefined)
 
       const confirmFooter = React.createElement(React.Fragment, null,
         React.createElement('button', { type: 'button', className: 'ssm-btn', onClick: () => { setConfirm(null); setAck(false) } }, translate('cancel')),
         React.createElement('button', {
           type: 'button',
           className: `ssm-btn ${confirm !== null && confirm.kind === 'delete' ? 'ssm-danger-solid' : ''}`,
-          disabled: busy !== null || (confirm !== null && confirm.kind === 'delete' && !ack),
-          onClick: () => { if (confirm !== null) void runBatches(confirm.kind, confirm.ids) },
+          disabled: !confirmValid || busy !== null || (confirm.kind === 'delete' && !ack),
+          onClick: () => { if (confirmValid && busy === null && (confirm.kind !== 'delete' || ack)) void runBatches(confirm.kind, confirm.ids) },
         }, busy === null ? translate('confirm') : translate(busy)))
 
       const emptyText = query.trim() !== ''
@@ -1188,43 +1371,51 @@
         , React.createElement('div', { className: 'ssm-tabs', role: 'tablist' },
           React.createElement('button', {
             type: 'button', role: 'tab', 'aria-selected': tab === 'all', className: `ssm-tab${tab === 'all' ? ' on' : ''}`,
-            onClick: () => { setTab('all'); setSelected(new Set()) },
+            onClick: () => changeTab('all'), disabled: busy !== null,
           }, translate('tabAll')),
           React.createElement('button', {
             type: 'button', role: 'tab', 'aria-selected': tab === 'archived', className: `ssm-tab${tab === 'archived' ? ' on' : ''}`,
-            onClick: () => { setTab('archived'); setSelected(new Set()) },
+            onClick: () => changeTab('archived'), disabled: busy !== null,
           }, translate('tabArchived')),
           React.createElement('button', {
             type: 'button', role: 'tab', 'aria-selected': tab === 'tools', className: `ssm-tab${tab === 'tools' ? ' on' : ''}`,
-            onClick: () => { setTab('tools'); setSelected(new Set()) },
+            onClick: () => changeTab('tools'), disabled: busy !== null,
           }, translate('tabTools')))
         , tab === 'tools' ? null : React.createElement('div', { className: 'ssm-toolbar' },
           React.createElement('div', { className: 'ssm-view' },
-            React.createElement('button', { type: 'button', className: view === 'workspace' ? 'on' : '', onClick: () => setView('workspace') }, translate('viewWorkspace')),
-            React.createElement('button', { type: 'button', className: view === 'flat' ? 'on' : '', onClick: () => setView('flat') }, translate('viewFlat')))
+            React.createElement('button', { type: 'button', className: view === 'workspace' ? 'on' : '', onClick: () => changeView('workspace') }, translate('viewWorkspace')),
+            React.createElement('button', { type: 'button', className: view === 'flat' ? 'on' : '', onClick: () => changeView('flat') }, translate('viewFlat')))
           , React.createElement('input', {
             className: 'ssm-search',
             placeholder: translate('searchPlaceholder'),
             value: query,
-            onChange: (event) => setQuery(event.target.value),
+            onChange: (event) => { setPage(0); setQuery(event.target.value) },
             'aria-label': translate('searchPlaceholder'),
           })
-          , React.createElement('span', { className: 'ssm-count' }, translate('groupCount', { n: visible.length })))
+          , React.createElement('span', { className: 'ssm-count' }, searching ? translate('searchPending') : translate('groupCount', { n: matchCount })))
         , tab === 'tools' ? null : React.createElement('div', { className: 'ssm-toolbar' },
           React.createElement('label', { className: 'ssm-selectAll' },
-            React.createElement('input', { type: 'checkbox', checked: allSelected, onChange: toggleSelectAll }),
+            React.createElement('input', { type: 'checkbox', checked: allSelected, disabled: searching || busy !== null || pageIds.length === 0, onChange: toggleSelectAll }),
             translate('selectAll')),
-          React.createElement('span', { className: 'ssm-count' }, translate('selectedCount', { n: selected.size })),
+          React.createElement('span', { className: 'ssm-count' },
+            translate('selectedCount', { n: selectedIds.length }),
+            selectedElsewhere > 0 ? ` · ${translate('selectedElsewhere', { n: selectedElsewhere })}` : ''),
+          selectedIds.length > 0 ? React.createElement('button', { type: 'button', className: 'ssm-btn', disabled: busy !== null, onClick: () => setSelected(new Set()) }, translate('clearSelection')) : null,
           tab === 'archived'
-            ? React.createElement('button', { type: 'button', className: 'ssm-btn', disabled: selected.size === 0 || busy !== null, onClick: () => openConfirm('unarchive') }, busy === 'unarchiving' ? translate('unarchiving') : translate('unarchive'))
-            : React.createElement('button', { type: 'button', className: 'ssm-btn', disabled: selected.size === 0 || busy !== null, onClick: () => openConfirm('archive') }, busy === 'archiving' ? translate('archiving') : translate('archive')),
+            ? React.createElement('button', { type: 'button', className: 'ssm-btn', disabled: selectedIds.length === 0 || searching || busy !== null, onClick: () => openConfirm('unarchive') }, busy === 'unarchiving' ? translate('unarchiving') : translate('unarchive'))
+            : React.createElement('button', { type: 'button', className: 'ssm-btn', disabled: selectedIds.length === 0 || searching || busy !== null, onClick: () => openConfirm('archive') }, busy === 'archiving' ? translate('archiving') : translate('archive')),
           React.createElement('button', {
             type: 'button',
             className: 'ssm-btn ssm-danger',
-            disabled: selected.size === 0 || busy !== null,
+            disabled: selectedIds.length === 0 || searching || busy !== null,
             onClick: () => openConfirm('delete'),
           }, busy === 'deleting' ? translate('deleting') : translate('delete')))
 
+        , tab !== 'tools' && lastPage > 0 ? React.createElement('nav', { className: 'ssm-toolbar', 'aria-label': translate('title') },
+          React.createElement('button', { type: 'button', className: 'ssm-btn', disabled: searching || pageIndex === 0, onClick: () => setPage(pageIndex - 1) }, translate('previousPage')),
+          React.createElement('span', { className: 'ssm-hint', 'aria-live': 'polite' }, translate('pageStatus', { start: start + 1, end: start + pageEntries.length, n: total })),
+          React.createElement('button', { type: 'button', className: 'ssm-btn', disabled: searching || pageIndex === lastPage, onClick: () => setPage(pageIndex + 1) }, translate('nextPage')))
+          : null
         , notice !== null ? React.createElement('div', { className: 'ssm-notice' }, notice) : null
         , error !== null
           ? React.createElement('div', { className: 'ssm-toolbar' },
@@ -1239,122 +1430,25 @@
                 React.createElement('span', { className: 'ssm-skeletonBar', style: { width: 16, height: 16, flex: 'none' } }),
                 React.createElement('span', { className: 'ssm-skeletonBar w2' }),
                 React.createElement('span', { className: 'ssm-skeletonBar w3' }))))
-            : arranged.every((group) => group.entries.length === 0)
+            : total === 0
               ? React.createElement('div', { className: 'ssm-empty' }, emptyText)
-              : React.createElement('div', { className: 'ssm-list', onMouseDown: (event) => { if (event.button === 0 && event.target === event.currentTarget) setSelected(new Set()) } },
-              arranged.map((group) => React.createElement('div', { key: group.key },
-                group.title !== null && view === 'workspace'
-                  ? React.createElement('div', { className: 'ssm-group' },
-                    React.createElement('span', { className: 'ssm-groupTitle', title: group.key }, group.title),
-                    React.createElement('span', { className: 'ssm-groupCount' }, translate('groupCount', { n: group.rows.length })))
-                  : null
-                , group.entries.filter((entry) => !treeIndex.hidden(entry)).map(({ row, depth }) => {
-                  const summary = summaryOf(row.id)
-                  const title = row.title ?? summary?.title ?? summary?.displayTitle ?? row.displayTitle ?? row.id
-                  const running = summary?.running ?? row.running
-                  const isCurrent = normId(row.id) === currentId
-                  const isSelected = selected.has(row.id)
-                  const isOpen = expanded.has(row.id)
-                  const hasChildren = treeIndex.parentIds.has(normId(row.id))
-                  const treeOpen = !treeCollapsed.has(normId(row.id))
-                  const titleOpen = titleExpanded.has(row.id)
-                  const time = summary?.updatedAt ?? row.createdAt
-                  return React.createElement('div', { key: row.id },
-                    React.createElement('div', {
-                      className: `ssm-row${isSelected ? ' on' : ''}`,
-                      style: { paddingLeft: 8 + depth * 16 },
-                      onClick: (event) => {
-                        if (event.target.closest('button,input,label,a') !== null) return
-                        toggleTitle(row)
-                      },
-                    },
-                    React.createElement('span', { className: 'ssm-treeSlot' },
-                      hasChildren
-                        ? React.createElement('button', {
-                          type: 'button',
-                          className: 'ssm-treeBtn',
-                          title: translate(treeOpen ? 'treeToggleCollapse' : 'treeToggle'),
-                          'aria-label': translate(treeOpen ? 'treeToggleCollapse' : 'treeToggle'),
-                          'aria-expanded': treeOpen,
-                          onClick: () => toggleTree(row),
-                        }, React.createElement('span', { className: `ssm-treeChevron${treeOpen ? ' open' : ''}` },
-                          React.createElement(TreeChevron)))
-                        : null),
-                    React.createElement('span', { className: 'ssm-check' },
-                      isCurrent
-                        ? React.createElement('span', { className: 'ssm-badge current' }, translate('current'))
-                        : React.createElement('input', {
-                          type: 'checkbox',
-                          checked: isSelected,
-                          'aria-label': title,
-                          onChange: (event) => toggleRow(row, event.target.checked),
-                        })),
-                    depth > 0 ? React.createElement('span', { className: 'ssm-badge sub' }, translate('subagent')) : null,
-                    row.archived ? React.createElement('span', { className: 'ssm-badge' }, translate('tabArchived')) : null,
-                    React.createElement('span', {
-                      className: 'ssm-titleCell',
-                      role: 'button',
-                      tabIndex: 0,
-                      'aria-expanded': titleOpen,
-                      'aria-label': title,
-                      onKeyDown: (event) => {
-                        if (event.key !== 'Enter' && event.key !== ' ') return
-                        event.preventDefault()
-                        event.stopPropagation()
-                        toggleTitle(row)
-                      },
-                    },
-                      React.createElement('span', { className: 'ssm-titleText' },
-                        React.createElement('span', { className: `ssm-rowTitle${titleOpen ? ' expanded' : ''}`, title: title }, title),
-                        React.createElement('span', { className: 'ssm-rowSub', title: row.id }, row.id))),
-                    React.createElement('span', { className: 'ssm-time', title: absoluteTime(time) }, timeLabel(time)),
-                    React.createElement('span', { className: 'ssm-time ssm-size' }, formatBytes(row.sizeBytes ?? 0)),
-                    React.createElement('button', {
-                      type: 'button', className: 'ssm-iconBtn', title: translate('copySessionFile'), 'aria-label': translate('copySessionFile'),
-                      onClick: async () => {
-                        try {
-                          let path
-                          try {
-                            path = (await api('session-file-path', { sessionId: row.id })).path
-                          } catch (reason) {
-                            // Hosts before 0.2.0 know only `open-folder`; the route
-                            // returns the record directory, so append the v4 log name.
-                            if (!reason || reason.code !== 'not-found') throw reason
-                            const dir = (await api('open-folder', { sessionId: row.id })).path
-                            const sep = dir.endsWith('/') || dir.endsWith('\\') ? '' : dir.includes('\\') ? '\\' : '/'
-                            path = `${dir}${sep}session.v4.jsonl.zstd`
-                          }
-                          await copyText(path)
-                          emitToast(translate('copyPathToast', { path }))
-                        } catch (reason) {
-                          emitToast(translate('copyPathFailed', { message: reason instanceof Error ? reason.message : String(reason) }))
-                        }
-                      },
-                    }, React.createElement(CopyIcon, { size: 14 })),
-                    React.createElement('button', {
-                      type: 'button', className: 'ssm-iconBtn', title: translate('details'), 'aria-label': translate('details'), 'aria-expanded': isOpen,
-                      onClick: () => void openDetails(row),
-                    }, React.createElement('span', { className: `ssm-chevron${isOpen ? ' open' : ''}` },
-                      ChevronIcon !== undefined ? React.createElement(ChevronIcon, { size: 12 }) : React.createElement(FallbackIcon, { path: ICON_CHEVRON, size: 12, filled: false })))
-                    )
-                    , isOpen
-                      ? React.createElement(DetailsPanel, {
-                        details: details.get(row.id) ?? null,
-                        loading: detailState.get(row.id) === 'loading',
-                        error: typeof detailState.get(row.id) === 'string' && detailState.get(row.id) !== 'loading' ? detailState.get(row.id) : undefined,
-                        onDeleteFiles: (paths) => deleteFilesOf(row, paths),
-                        onOpenFolder: async () => {
-                          try {
-                            await openFolder(row.id)
-                          } catch (reason) {
-                            setNotice(`${translate('openFolderFailed')}: ${reason instanceof Error ? reason.message : String(reason)}`)
-                          }
-                        },
-                      })
-                      : null)
-                })
-              )
-            ))
+              : React.createElement('div', { className: 'ssm-list', ref: listRef,
+                onMouseDown: (event) => { if (event.button === 0 && event.target === event.currentTarget) setSelected(new Set()) } },
+                pageGroups.map((group) => React.createElement('div', { key: group.key ?? '__ungrouped__' },
+                  view === 'workspace' ? React.createElement('div', { className: 'ssm-group' },
+                    React.createElement('span', { className: 'ssm-groupTitle', title: group.key }, group.key === null ? translate('groupUngrouped') : (groupNames[group.index] ?? workspaceNameOf(group.key, new Map()))),
+                    React.createElement('span', { className: 'ssm-groupCount' }, translate('groupCount', { n: group.count }))) : null,
+                  group.entries.map(({ record, depth, hasChildren, treeOpen, context }) => {
+                    const row = record.row
+                    const [title, time] = valuesById.get(row.id)
+                    return React.createElement(SessionRow, {
+                      key: row.id, row, depth, hasChildren, treeOpen, context, title, time, revision, now,
+                      blocked: searching || busy !== null, inSearch: wanted !== '', isCurrent: record.id === currentId,
+                      isSelected: !context && selected.has(row.id), isOpen: expanded.has(row.id), titleOpen: titleExpanded.has(row.id),
+                      detail: details.get(row.id), detailStatus: detailState.get(row.id),
+                      toggleTitle, toggleTree, toggleRow, openDetails, deleteFilesOf, openRowFolder,
+                    })
+                  }))))
         , React.createElement(Dialog, {
           open: confirm !== null,
           title: confirm === null
@@ -1367,7 +1461,9 @@
             translate(confirm.kind === 'delete' ? 'deleteConfirmBody' : confirm.kind === 'archive' ? 'archiveConfirmBody' : 'unarchiveConfirmBody', { n: confirm.ids.length }),
             confirm.kind === 'delete' && runningSelected > 0
               ? React.createElement('div', { className: 'ssm-hint', style: { marginTop: 6 } }, translate('deleteConfirmRunning', { n: runningSelected }))
-              : null),
+              : null,
+            confirm.selectedElsewhere > 0 ? React.createElement('div', { className: 'ssm-hint' }, translate('selectedElsewhere', { n: confirm.selectedElsewhere })) : null,
+            !confirmValid ? React.createElement('div', { className: 'ssm-error', role: 'status' }, translate('selectionChanged')) : null),
           confirm.kind === 'delete'
             ? React.createElement('label', { className: 'ssm-ack', style: { marginTop: 8 } },
               React.createElement('input', {
